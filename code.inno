@@ -1,0 +1,274 @@
+#define BLYNK_TEMPLATE_ID "TMPL6WLQLuZVE"
+#define BLYNK_TEMPLATE_NAME "TempControlESP32"
+#define BLYNK_AUTH_TOKEN "1WMnZHbOmM5ICtvR2LuKMK2QT7mZuY2w"
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ---------- OLED Settings ----------
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// ---------- Pin Definitions ----------
+#define DS18B20_PIN 4
+#define RELAY1_PIN 25
+#define RELAY2_PIN 26
+
+// ---------- WiFi Credentials ----------
+char ssid[] = "Me";
+char pass[] = "mehedi113";
+
+// ---------- Blynk Virtual Pins ----------
+#define VPIN_TEMP       V0  // Temperature gauge
+#define VPIN_RELAY1     V1  // Relay 1 button
+#define VPIN_RELAY2     V2  // Relay 2 button
+#define VPIN_MODE       V3  // Auto/Manual mode switch
+#define VPIN_THRESHOLD  V4  // Temperature threshold slider
+#define VPIN_STATUS     V5  // Status display
+
+// ---------- DS18B20 Setup ----------
+OneWire oneWire(DS18B20_PIN);
+DallasTemperature sensors(&oneWire);
+
+// ---------- Variables ----------
+float temperature = 0.0;
+bool relay1State = false;
+bool relay2State = true;
+bool manualMode = false;
+float tempThreshold = 36.0; // Default threshold
+BlynkTimer timer;
+unsigned long lastUpdate = 0;
+
+// ---------- Manual Mode Switch ----------
+BLYNK_WRITE(VPIN_MODE) {
+  manualMode = param.asInt(); // 1 = Manual, 0 = Auto
+  
+  if (!manualMode) {
+    // When switching to Auto, apply temperature-based control immediately
+    applyAutoControl();
+  }
+  
+  updateBlynkStatus();
+  updateDisplay();
+}
+
+// ---------- Relay 1 Manual Control ----------
+BLYNK_WRITE(VPIN_RELAY1) {
+  if (manualMode) {
+    relay1State = param.asInt();
+    digitalWrite(RELAY1_PIN, relay1State ? HIGH : LOW);
+    updateDisplay();
+  }
+}
+
+// ---------- Relay 2 Manual Control ----------
+BLYNK_WRITE(VPIN_RELAY2) {
+  if (manualMode) {
+    relay2State = param.asInt();
+    digitalWrite(RELAY2_PIN, relay2State ? HIGH : LOW);
+    updateDisplay();
+  }
+}
+
+// ---------- Temperature Threshold Control ----------
+BLYNK_WRITE(VPIN_THRESHOLD) {
+  tempThreshold = param.asFloat();
+  if (!manualMode) {
+    applyAutoControl();
+  }
+}
+
+// ---------- Apply Auto Control Logic ----------
+void applyAutoControl() {
+  if (temperature < tempThreshold) {
+    // Cold: Relay2 ON (heating), Relay1 OFF
+    relay1State = false;
+    relay2State = true;
+  } else {
+    // Hot: Relay1 ON (cooling), Relay2 OFF
+    relay1State = true;
+    relay2State = false;
+  }
+  
+  digitalWrite(RELAY1_PIN, relay1State ? HIGH : LOW);
+  digitalWrite(RELAY2_PIN, relay2State ? HIGH : LOW);
+  
+  // Update Blynk button states
+  Blynk.virtualWrite(VPIN_RELAY1, relay1State);
+  Blynk.virtualWrite(VPIN_RELAY2, relay2State);
+}
+
+// ---------- Update Blynk Status Display ----------
+void updateBlynkStatus() {
+  String status = "";
+  status += "Mode: ";
+  status += manualMode ? "MANUAL" : "AUTO";
+  status += "\nTemp: ";
+  status += String(temperature, 1);
+  status += "°C\nThreshold: ";
+  status += String(tempThreshold, 1);
+  status += "°C\nRelay1: ";
+  status += relay1State ? "ON" : "OFF";
+  status += " | Relay2: ";
+  status += relay2State ? "ON" : "OFF";
+  
+  Blynk.virtualWrite(VPIN_STATUS, status);
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Initialize relay pins
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  digitalWrite(RELAY1_PIN, LOW);
+  digitalWrite(RELAY2_PIN, HIGH);
+
+  // Initialize DS18B20
+  sensors.begin();
+
+  // Initialize OLED
+  Wire.begin(21, 22);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED not found at 0x3C");
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println(F("Connecting WiFi..."));
+  display.display();
+
+  // Connect to Blynk
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println(F("Connected!"));
+  display.display();
+  delay(1000);
+
+  // Sync with Blynk server to get current settings
+  Blynk.syncAll();
+
+  // Timer to read temperature every 2 seconds
+  timer.setInterval(2000L, readTemperature);
+  
+  // Timer to update Blynk status every 5 seconds
+  timer.setInterval(5000L, updateBlynkStatus);
+}
+
+// ---------- Read Temperature Function ----------
+void readTemperature() {
+  sensors.requestTemperatures();
+  float newTemp = sensors.getTempCByIndex(0);
+
+  // Validate temperature reading
+  if (newTemp == DEVICE_DISCONNECTED_C || newTemp < -50 || newTemp > 125) {
+    displayError();
+    Blynk.virtualWrite(VPIN_STATUS, "ERROR: Sensor disconnected!");
+    return;
+  }
+
+  temperature = newTemp;
+
+  // Send temperature to Blynk
+  Blynk.virtualWrite(VPIN_TEMP, temperature);
+
+  // Apply auto control only in auto mode
+  if (!manualMode) {
+    applyAutoControl();
+  }
+
+  updateDisplay();
+  
+  // Print to Serial for debugging
+  Serial.print("Temp: ");
+  Serial.print(temperature);
+  Serial.print("°C | Mode: ");
+  Serial.print(manualMode ? "Manual" : "Auto");
+  Serial.print(" | R1: ");
+  Serial.print(relay1State ? "ON" : "OFF");
+  Serial.print(" | R2: ");
+  Serial.println(relay2State ? "ON" : "OFF");
+}
+
+// ---------- Loop ----------
+void loop() {
+  Blynk.run();
+  timer.run();
+}
+
+// ---------- OLED Display Function ----------
+void updateDisplay() {
+  display.clearDisplay();
+  
+  // Title
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(F("Temp Controller"));
+  display.drawLine(0, 9, 128, 9, SSD1306_WHITE);
+
+  // Temperature
+  display.setTextSize(2);
+  display.setCursor(0, 13);
+  display.print(temperature, 1);
+  display.cp437(true);
+  display.write(167); // Degree symbol
+  display.println("C");
+
+  // Threshold
+  display.setTextSize(1);
+  display.setCursor(0, 33);
+  display.print(F("Set: "));
+  display.print(tempThreshold, 1);
+  display.write(167);
+  display.print("C");
+
+  // Relay status
+  display.setCursor(0, 44);
+  display.print(F("R1:"));
+  display.print(relay1State ? "ON " : "OFF");
+  display.setCursor(65, 44);
+  display.print(F("R2:"));
+  display.print(relay2State ? "ON " : "OFF");
+
+  // Mode
+  display.setCursor(0, 56);
+  display.print(F("Mode: "));
+  display.print(manualMode ? "MANUAL" : "AUTO  ");
+
+  display.display();
+}
+
+// ---------- Error Display ----------
+void displayError() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(10, 15);
+  display.println(F("! SENSOR ERROR !"));
+  display.setCursor(0, 30);
+  display.println(F("Check DS18B20"));
+  display.setCursor(0, 45);
+  display.println(F("Connection"));
+  display.display();
+  
+  Serial.println("ERROR: DS18B20 not responding!");
+}
+
+// ---------- Blynk Connected Callback ----------
+BLYNK_CONNECTED() {
+  // Sync all virtual pins when reconnected
+  Blynk.syncAll();
+  Serial.println("Blynk Connected!");
+}
